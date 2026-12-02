@@ -1,6 +1,6 @@
 use futures::{StreamExt, executor::block_on};
 
-use super::{Listener, PeerConnection, Reply};
+use super::{Barrier, Listener, PeerConnection, Reply};
 use crate::{
     error::ErrorKind,
     low_level::anonymous_listener,
@@ -27,6 +27,49 @@ fn a_reply_whose_handler_is_dropped_is_invalid() {
     drop(tx);
     let error = block_on(Reply { reply }).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionInvalid);
+}
+
+#[test]
+fn a_barrier_whose_handler_is_dropped_resolves() {
+    let (tx, done) = futures_channel::oneshot::channel();
+    drop(tx);
+    block_on(Barrier { done });
+}
+
+#[test]
+fn named_connections_report_their_service() {
+    let mut client = PeerConnection::connect(MISSING);
+    assert_eq!(client.name(), Some(MISSING));
+    client.send_message(Dictionary::builder().build());
+    block_on(client.next()).unwrap().unwrap_err();
+    assert!(client.invalidation_reason().is_some());
+    block_on(client.send_barrier());
+}
+
+#[test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "reads the private `_listener` field"
+)]
+fn barriers_resolve_after_earlier_messages() {
+    let mut service = Listener::start(anonymous_listener());
+    let client = PeerConnection::start(service._listener.connect());
+    let sender = client.sender();
+    client.send_message(Dictionary::builder().build());
+    block_on(client.send_barrier());
+    block_on(sender.send_barrier());
+
+    let mut peer = block_on(service.next()).unwrap().unwrap();
+    block_on(peer.next()).unwrap().unwrap();
+    assert_eq!(client.name(), None);
+    assert_eq!(peer.name(), None);
+    assert_eq!(peer.invalidation_reason(), None);
+
+    drop(client);
+    let error = block_on(peer.next()).unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionInvalid);
+    assert!(peer.invalidation_reason().is_some());
+    block_on(sender.send_barrier());
 }
 
 #[test]
