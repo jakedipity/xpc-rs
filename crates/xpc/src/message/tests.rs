@@ -1,16 +1,42 @@
+use libxpc_sys::_xpc_error_connection_invalid;
+
 use super::{
-    Array, Bool, Data, Date, Dictionary, Double, Fd, Int64, Message, MessageRef, Null, String,
-    Uint64, Uuid,
+    Array, Bool, Data, Date, Dictionary, Double, Endpoint, Fd, Int64, Message, MessageRef, Null,
+    String, Uint64, Uuid,
 };
-use crate::{low_level::endpoint, object::Object, rc::Retained};
+use crate::{connection::Listener, object::Object, rc::Retained};
+
+/// Returns an object of a type this crate doesn't wrap. libxpc's error objects are one.
+pub(crate) fn unwrapped() -> Retained<Object> {
+    // SAFETY: `_xpc_error_connection_invalid` is a libxpc global that lives for the whole process
+    Retained::retain(unsafe {
+        Object::from_ptr((&raw const _xpc_error_connection_invalid).cast_mut().cast())
+    })
+}
+
+/// Returns the endpoint of an anonymous listener that has already stopped.
+pub(crate) fn endpoint() -> Retained<Endpoint> {
+    Listener::anonymous(|_| {}).endpoint()
+}
 
 #[test]
 fn unwrapped_types_become_other() {
-    let endpoint = endpoint();
-    let message = MessageRef::from(&*endpoint);
+    let unwrapped = unwrapped();
+    let message = MessageRef::from(&*unwrapped);
     assert!(matches!(message, MessageRef::Other(_)));
-    assert_eq!(message.as_object().type_name(), c"endpoint");
-    assert!(matches!(Message::from(endpoint), Message::Other(_)));
+    assert_eq!(message.as_object().type_name(), c"error");
+    assert!(matches!(Message::from(unwrapped), Message::Other(_)));
+}
+
+#[test]
+fn endpoints_get_their_own_variant() {
+    let endpoint: Retained<Object> = endpoint().into();
+    assert!(matches!(
+        MessageRef::from(&*endpoint),
+        MessageRef::Endpoint(_)
+    ));
+    assert_eq!(endpoint.type_name(), c"endpoint");
+    assert!(matches!(Message::from(endpoint), Message::Endpoint(_)));
 }
 
 #[test]
@@ -38,8 +64,8 @@ fn debug_shows_values() {
         "Uuid(01234567-89ab-cdef-0123-456789abcdef)"
     );
     assert_eq!(
-        format!("{:?}", Message::from(endpoint())),
-        "Other(\"endpoint\")"
+        format!("{:?}", Message::from(unwrapped())),
+        "Other(\"error\")"
     );
 }
 
@@ -71,7 +97,8 @@ fn every_variant_converts() {
         String::new(c"s").into(),
         Uint64::new(1).into(),
         Uuid::new([0; 16]).into(),
-        endpoint(),
+        endpoint().into(),
+        unwrapped(),
     ];
     for value in values {
         let message = Message::from(value.clone());
@@ -111,7 +138,7 @@ fn conversions_round_trip() {
             .is_ok()
     );
     assert!(matches!(
-        MessageRef::from(&*endpoint()).to_message(),
+        MessageRef::from(&*unwrapped()).to_message(),
         Message::Other(_)
     ));
 }
@@ -119,19 +146,19 @@ fn conversions_round_trip() {
 #[test]
 fn builders_take_every_kind_of_value() {
     let data = Data::new(b"hi");
-    let endpoint = endpoint();
+    let unwrapped = unwrapped();
     let message = Message::from(Data::new(b"m"));
     let array = Array::builder()
         .push(&data)
         .push(&*data)
         .push(data.clone())
-        .push(&endpoint)
+        .push(&unwrapped)
         .push(MessageRef::from(&message))
         .push(message.clone())
         .build();
     assert_eq!(array.len(), 6);
     let dict = Dictionary::builder()
-        .insert(c"other", MessageRef::from(&*endpoint))
+        .insert(c"other", MessageRef::from(&*unwrapped))
         .insert(c"message", message)
         .build();
     assert!(matches!(dict.get(c"other"), Some(MessageRef::Other(_))));

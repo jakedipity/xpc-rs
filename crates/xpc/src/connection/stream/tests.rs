@@ -30,13 +30,9 @@ fn a_reply_whose_handler_is_dropped_is_invalid() {
 }
 
 #[test]
-#[expect(
-    clippy::used_underscore_binding,
-    reason = "reads the private `_listener` field"
-)]
 fn stream_echo() {
     let mut service = Listener::start(anonymous_listener());
-    let mut client = PeerConnection::start(service._listener.connect());
+    let mut client = PeerConnection::start(service.inner.connect());
     client.send_message(
         Dictionary::builder()
             .insert(c"hello", Data::new(b"hi"))
@@ -55,13 +51,9 @@ fn stream_echo() {
 }
 
 #[test]
-#[expect(
-    clippy::used_underscore_binding,
-    reason = "reads the private `_listener` field"
-)]
 fn stream_request_and_reply() {
     let mut service = Listener::start(anonymous_listener());
-    let client = PeerConnection::start(service._listener.connect());
+    let client = PeerConnection::start(service.inner.connect());
     let reply = client.send_message_with_reply(
         Dictionary::builder()
             .insert(c"hello", Data::new(b"hi"))
@@ -84,15 +76,11 @@ fn stream_request_and_reply() {
 }
 
 #[test]
-#[expect(
-    clippy::used_underscore_binding,
-    reason = "reads the private `_listener` field"
-)]
 fn a_stream_sender_sends_while_another_task_reads() {
     use std::collections::HashSet;
 
     let mut service = Listener::start(anonymous_listener());
-    let client = PeerConnection::start(service._listener.connect());
+    let client = PeerConnection::start(service.inner.connect());
     let sender = client.sender();
     assert_eq!(sender, client.sender());
     assert_eq!(HashSet::from([sender.clone(), client.sender()]).len(), 1);
@@ -124,4 +112,29 @@ fn a_stream_sender_sends_while_another_task_reads() {
         .send_message(Dictionary::builder().build())
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionInvalid);
+}
+
+#[test]
+fn an_anonymous_stream_listener_serves_clients_through_its_endpoint() {
+    let mut service = Listener::anonymous();
+    let client = PeerConnection::connect_endpoint(&service.endpoint());
+    let reply = client.send_message_with_reply(
+        Dictionary::builder()
+            .insert(c"hello", Data::new(b"hi"))
+            .build(),
+    );
+
+    let mut peer = block_on(service.next()).unwrap().unwrap();
+    let request = block_on(peer.next()).unwrap().unwrap();
+    request
+        .create_reply()
+        .unwrap()
+        .insert(c"echo", &request)
+        .send();
+
+    let reply = block_on(reply).unwrap();
+    assert!(matches!(
+        reply.get(c"echo"),
+        Some(MessageRef::Dictionary(_))
+    ));
 }

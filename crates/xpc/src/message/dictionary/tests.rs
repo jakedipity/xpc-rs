@@ -1,7 +1,6 @@
 use super::{Dictionary, DictionaryBuilder, non_null_or_abort};
 use crate::{
-    low_level::endpoint,
-    message::{Data, Int64, MessageRef, String},
+    message::{Data, Int64, MessageRef, String, tests::endpoint},
     tests::{SIGABRT, in_child, signal_from_child},
 };
 
@@ -22,9 +21,10 @@ fn lookups() {
     assert!(matches!(dict.get(c"data"), Some(MessageRef::Data(d)) if d.as_slice() == b"hi"));
     assert!(matches!(dict.get(c"name"), Some(MessageRef::String(s)) if s.as_str() == Ok("xpc")));
     assert!(matches!(dict.get(c"int"), Some(MessageRef::Int64(i)) if i.value() == 7));
-    assert!(
-        matches!(dict.get(c"endpoint"), Some(MessageRef::Other(o)) if o.type_name() == c"endpoint")
-    );
+    assert!(matches!(
+        dict.get(c"endpoint"),
+        Some(MessageRef::Endpoint(_))
+    ));
     assert!(Dictionary::builder().build().is_empty());
     assert!(dict.create_reply().is_none());
 }
