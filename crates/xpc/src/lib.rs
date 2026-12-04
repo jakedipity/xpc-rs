@@ -14,6 +14,11 @@
 //! Handlers run on XPC's threads. A connection delivers its events one at a time, and a
 //! panic in any handler aborts the process.
 //!
+//! [`sys`] re-exports the raw bindings for calls this crate doesn't wrap. An object's
+//! `as_ptr`, [`Object::from_ptr`](object::Object::from_ptr), and
+//! [`Retained::from_raw`](rc::Retained::from_raw) and [`into_raw`](rc::Retained::into_raw) move
+//! objects between the two.
+//!
 //! ## Examples
 //!
 //! A client that sends a request and waits for its reply:
@@ -79,5 +84,8 @@ pub mod message;
 pub mod object;
 #[expect(unsafe_code, reason = "retains and releases libxpc objects")]
 pub mod rc;
+
+/// Raw bindings to libxpc, for calls this crate doesn't wrap.
+pub use libxpc_sys as sys;
 #[cfg(test)]
 mod tests;
