@@ -17,9 +17,9 @@ use std::{
 
 use libxpc_sys::{
     XPC_CONNECTION_MACH_SERVICE_LISTENER, xpc_connection_activate, xpc_connection_cancel,
-    xpc_connection_create_mach_service, xpc_connection_send_message,
+    xpc_connection_create_mach_service, xpc_connection_resume, xpc_connection_send_message,
     xpc_connection_send_message_with_reply, xpc_connection_send_message_with_reply_sync,
-    xpc_connection_set_event_handler, xpc_connection_t,
+    xpc_connection_set_event_handler, xpc_connection_suspend, xpc_connection_t,
 };
 
 use crate::{
@@ -138,6 +138,38 @@ impl Connection {
     pub(crate) fn cancel(&self) {
         // SAFETY: `self` is a live connection
         unsafe { xpc_connection_cancel(self.as_conn_ptr()) }
+    }
+
+    /// Holds the connection's events until [`resume`](Self::resume). Sends and replies still go
+    /// through.
+    ///
+    /// libxpc traps if the last reference to a suspended connection is released, and if `resume`
+    /// is called more often than `suspend`.
+    ///
+    /// This corresponds to [`xpc_connection_suspend`](libxpc_sys::xpc_connection_suspend).
+    #[doc(alias = "xpc_connection_suspend")]
+    #[cfg_attr(
+        not(any(feature = "stream", test)),
+        expect(dead_code, reason = "only the stream layer suspends connections")
+    )]
+    #[inline]
+    pub(crate) fn suspend(&self) {
+        // SAFETY: `self` is a live connection
+        unsafe { xpc_connection_suspend(self.as_conn_ptr()) }
+    }
+
+    /// Delivers the events [`suspend`](Self::suspend) held.
+    ///
+    /// This corresponds to [`xpc_connection_resume`](libxpc_sys::xpc_connection_resume).
+    #[doc(alias = "xpc_connection_resume")]
+    #[cfg_attr(
+        not(any(feature = "stream", test)),
+        expect(dead_code, reason = "only the stream layer suspends connections")
+    )]
+    #[inline]
+    pub(crate) fn resume(&self) {
+        // SAFETY: `self` is a live connection
+        unsafe { xpc_connection_resume(self.as_conn_ptr()) }
     }
 
     #[inline]
