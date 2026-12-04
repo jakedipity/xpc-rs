@@ -7,7 +7,7 @@ use super::{Listener, PeerConnection, on_incoming, on_message};
 use crate::{
     error::ErrorKind,
     low_level::{Event, anonymous_listener},
-    message::{Data, Dictionary, MessageRef},
+    message::{Data, Dictionary, ValueRef},
     rc::Retained,
     tests::{SIGABRT, in_child, signal_from_child},
 };
@@ -22,14 +22,14 @@ fn message() -> Retained<Dictionary> {
 
 fn hello(dict: &Dictionary) -> Option<Vec<u8>> {
     match dict.get(c"hello")? {
-        MessageRef::Data(d) => Some(d.as_slice().to_vec()),
+        ValueRef::Data(d) => Some(d.as_slice().to_vec()),
         _ => None,
     }
 }
 
 fn echoed_hello(reply: &Dictionary) -> Option<Vec<u8>> {
     match reply.get(c"echo")? {
-        MessageRef::Dictionary(echo) => hello(echo),
+        ValueRef::Dictionary(echo) => hello(echo),
         _ => None,
     }
 }
@@ -210,7 +210,7 @@ fn a_received_request_can_be_forwarded_with_a_blocking_send() {
     let client = PeerConnection::start(front.connect(), |_, _| {});
 
     let reply = client.send_message_with_reply_sync(message()).unwrap();
-    let Some(MessageRef::Dictionary(backend)) = reply.get(c"backend") else {
+    let Some(ValueRef::Dictionary(backend)) = reply.get(c"backend") else {
         panic!("expected the backend's reply under \"backend\"");
     };
     assert_eq!(echoed_hello(backend), Some(b"hi".to_vec()));
@@ -455,19 +455,19 @@ fn every_value_type_survives_a_round_trip() {
     let got = rx.recv_timeout(TIMEOUT).unwrap();
 
     assert_eq!(got.len(), 11);
-    assert!(matches!(got.get(c"array"), Some(MessageRef::Array(a))
-        if matches!(a.get(0), Some(MessageRef::Int64(i)) if i.value() == 1)));
-    assert!(matches!(got.get(c"bool"), Some(MessageRef::Bool(b)) if b.value()));
-    assert!(matches!(got.get(c"data"), Some(MessageRef::Data(d)) if d.as_slice() == b"d"));
-    assert!(matches!(got.get(c"date"), Some(MessageRef::Date(d)) if d.unix_nanos() == -5));
-    assert!(matches!(got.get(c"double"), Some(MessageRef::Double(d))
+    assert!(matches!(got.get(c"array"), Some(ValueRef::Array(a))
+        if matches!(a.get(0), Some(ValueRef::Int64(i)) if i.value() == 1)));
+    assert!(matches!(got.get(c"bool"), Some(ValueRef::Bool(b)) if b.value()));
+    assert!(matches!(got.get(c"data"), Some(ValueRef::Data(d)) if d.as_slice() == b"d"));
+    assert!(matches!(got.get(c"date"), Some(ValueRef::Date(d)) if d.unix_nanos() == -5));
+    assert!(matches!(got.get(c"double"), Some(ValueRef::Double(d))
         if d.value().to_bits() == 2.5_f64.to_bits()));
-    assert!(matches!(got.get(c"fd"), Some(MessageRef::Fd(f)) if f.dup().is_ok()));
-    assert!(matches!(got.get(c"int64"), Some(MessageRef::Int64(i)) if i.value() == -3));
-    assert!(matches!(got.get(c"null"), Some(MessageRef::Null(_))));
-    assert!(matches!(got.get(c"string"), Some(MessageRef::String(s)) if s.as_str() == Ok("s")));
-    assert!(matches!(got.get(c"uint64"), Some(MessageRef::Uint64(u)) if u.value() == u64::MAX));
-    assert!(matches!(got.get(c"uuid"), Some(MessageRef::Uuid(u)) if u.as_bytes() == &[9; 16]));
+    assert!(matches!(got.get(c"fd"), Some(ValueRef::Fd(f)) if f.dup().is_ok()));
+    assert!(matches!(got.get(c"int64"), Some(ValueRef::Int64(i)) if i.value() == -3));
+    assert!(matches!(got.get(c"null"), Some(ValueRef::Null(_))));
+    assert!(matches!(got.get(c"string"), Some(ValueRef::String(s)) if s.as_str() == Ok("s")));
+    assert!(matches!(got.get(c"uint64"), Some(ValueRef::Uint64(u)) if u.value() == u64::MAX));
+    assert!(matches!(got.get(c"uuid"), Some(ValueRef::Uuid(u)) if u.as_bytes() == &[9; 16]));
 }
 
 #[test]

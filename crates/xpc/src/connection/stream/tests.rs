@@ -4,7 +4,7 @@ use super::{Listener, PeerConnection, Reply};
 use crate::{
     error::ErrorKind,
     low_level::anonymous_listener,
-    message::{Data, Dictionary, MessageRef},
+    message::{Data, Dictionary, ValueRef},
 };
 
 const MISSING: &std::ffi::CStr = c"com.example.xpc-rs.missing";
@@ -48,7 +48,7 @@ fn stream_echo() {
     peer.send_message(&received);
 
     let echoed = block_on(client.next()).unwrap().unwrap();
-    let Some(MessageRef::Data(data)) = echoed.get(c"hello") else {
+    let Some(ValueRef::Data(data)) = echoed.get(c"hello") else {
         panic!("expected data under \"hello\"");
     };
     assert_eq!(data.as_slice(), b"hi");
@@ -77,7 +77,7 @@ fn stream_request_and_reply() {
         .send();
 
     let reply = block_on(reply).unwrap();
-    let Some(MessageRef::Data(data)) = reply.get(c"answer") else {
+    let Some(ValueRef::Data(data)) = reply.get(c"answer") else {
         panic!("expected data under \"answer\"");
     };
     assert_eq!(data.as_slice(), b"yes");
@@ -110,7 +110,7 @@ fn a_stream_sender_sends_while_another_task_reads() {
 
     let mut peer = block_on(service.next()).unwrap().unwrap();
     let message = block_on(peer.next()).unwrap().unwrap();
-    assert!(matches!(message.get(c"hello"), Some(MessageRef::Data(_))));
+    assert!(matches!(message.get(c"hello"), Some(ValueRef::Data(_))));
     let request = block_on(peer.next()).unwrap().unwrap();
     request
         .create_reply()
