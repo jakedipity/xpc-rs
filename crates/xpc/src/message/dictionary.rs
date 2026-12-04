@@ -12,7 +12,7 @@ use libxpc_sys::{
 };
 
 use crate::{
-    message::{Data, MessageRef, String, Value, debug_assert_not_connection},
+    message::{AsValue, Data, String, ValueRef, debug_assert_not_connection},
     object::Object,
     rc::{Retained, xpc_object},
 };
@@ -86,8 +86,8 @@ impl Dictionary {
     #[doc(alias = "xpc_dictionary_get_value")]
     #[must_use]
     #[inline]
-    pub fn get(&self, key: &CStr) -> Option<MessageRef<'_>> {
-        self.get_object(key).map(MessageRef::from)
+    pub fn get(&self, key: &CStr) -> Option<ValueRef<'_>> {
+        self.get_object(key).map(ValueRef::from)
     }
 
     /// Returns the value for `key` as an [`Object`], or `None` if there is none.
@@ -261,7 +261,7 @@ macro_rules! inserts {
         /// Panics in debug builds if `value` holds a connection.
         #[doc(alias = "xpc_dictionary_set_value")]
         #[inline]
-        pub fn insert(self, key: &CStr, value: impl Value) -> Self {
+        pub fn insert(self, key: &CStr, value: impl AsValue) -> Self {
             let obj = value.as_object();
             debug_assert_not_connection(obj);
             // SAFETY: `obj` is a live XPC object, and the dictionary takes its own retain on it

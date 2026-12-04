@@ -1,5 +1,5 @@
 use super::{Array, ArrayBuilder};
-use crate::message::{Data, Dictionary, MessageRef, String};
+use crate::message::{Data, Dictionary, String, ValueRef};
 
 #[test]
 fn push_and_get() {
@@ -11,9 +11,9 @@ fn push_and_get() {
         .build();
 
     assert_eq!(array.len(), 3);
-    assert!(matches!(array.get(0), Some(MessageRef::Data(d)) if d.as_slice() == b"first"));
-    assert!(matches!(array.get(1), Some(MessageRef::String(s)) if s.as_str() == Ok("second")));
-    assert!(matches!(array.get(2), Some(MessageRef::Dictionary(d)) if d.contains_key(c"k")));
+    assert!(matches!(array.get(0), Some(ValueRef::Data(d)) if d.as_slice() == b"first"));
+    assert!(matches!(array.get(1), Some(ValueRef::String(s)) if s.as_str() == Ok("second")));
+    assert!(matches!(array.get(2), Some(ValueRef::Dictionary(d)) if d.contains_key(c"k")));
     assert!(array.get(3).is_none());
     assert!(array.get(usize::MAX).is_none());
     assert!(Array::builder().build().is_empty());
