@@ -258,7 +258,7 @@ fn reply() -> (
 }
 
 fn forward() -> (
-    impl Fn(&connection::PeerConnection, Result<&Dictionary, Error>) + Send + Sync + 'static,
+    impl FnMut(&connection::PeerConnection, Result<&Dictionary, Error>) + Send + 'static,
     UnboundedReceiver<Item>,
 ) {
     let (tx, messages) = unbounded();

@@ -46,7 +46,7 @@ pub struct PeerConnection {
 
 impl PeerConnection {
     /// Connects to the Mach service `name`, calling `handler` on XPC's queue for each message or
-    /// error.
+    /// error. `handler` runs one event at a time.
     ///
     /// This corresponds to
     /// [`xpc_connection_create_mach_service`](libxpc_sys::xpc_connection_create_mach_service).
@@ -82,14 +82,14 @@ impl PeerConnection {
     pub fn connect<T, F>(name: T, handler: F) -> Self
     where
         T: AsRef<CStr>,
-        F: Fn(&PeerConnection, Result<&Dictionary, Error>) + Send + Sync + 'static,
+        F: FnMut(&PeerConnection, Result<&Dictionary, Error>) + Send + 'static,
     {
         Self::start(InactiveConnection::mach_service(name), handler)
     }
 
-    pub(crate) fn start<F>(inactive: InactiveConnection, handler: F) -> Self
+    pub(crate) fn start<F>(inactive: InactiveConnection, mut handler: F) -> Self
     where
-        F: Fn(&PeerConnection, Result<&Dictionary, Error>) + Send + Sync + 'static,
+        F: FnMut(&PeerConnection, Result<&Dictionary, Error>) + Send + 'static,
     {
         let closed = ClosedFlag::new();
         let conn = inactive.activate_with(|conn| {
@@ -329,7 +329,9 @@ pub struct Listener {
 
 impl Listener {
     /// Listens on the Mach service `name`, calling `handler` on XPC's queue for each connecting
-    /// client or error. The process's launchd plist must list `name` under `MachServices`.
+    /// client or error. `handler` runs one event at a time, though the handlers of the clients it
+    /// accepts run in parallel with it and with each other. The process's launchd plist must list
+    /// `name` under `MachServices`.
     ///
     /// This corresponds to
     /// [`xpc_connection_create_mach_service`](libxpc_sys::xpc_connection_create_mach_service) with
@@ -343,16 +345,16 @@ impl Listener {
     pub fn listen<T, F>(name: T, handler: F) -> Self
     where
         T: AsRef<CStr>,
-        F: Fn(Result<IncomingConnection, Error>) + Send + Sync + 'static,
+        F: FnMut(Result<IncomingConnection, Error>) + Send + 'static,
     {
         Self::start(InactiveConnection::mach_service_listener(name), handler)
     }
 
-    pub(crate) fn start<F>(inactive: InactiveConnection, handler: F) -> Self
+    pub(crate) fn start<F>(inactive: InactiveConnection, mut handler: F) -> Self
     where
-        F: Fn(Result<IncomingConnection, Error>) + Send + Sync + 'static,
+        F: FnMut(Result<IncomingConnection, Error>) + Send + 'static,
     {
-        let conn = inactive.activate(move |_, event| on_incoming(event, &handler));
+        let conn = inactive.activate(move |_, event| on_incoming(event, &mut handler));
         Self { conn }
     }
 }
@@ -372,7 +374,8 @@ pub struct IncomingConnection {
 }
 
 impl IncomingConnection {
-    /// Accepts the client, calling `handler` on XPC's queue for each message or error.
+    /// Accepts the client, calling `handler` on XPC's queue for each message or error. `handler`
+    /// runs one event at a time, in parallel with other clients' handlers.
     ///
     /// This corresponds to
     /// [`xpc_connection_set_event_handler`](libxpc_sys::xpc_connection_set_event_handler) and
@@ -385,7 +388,7 @@ impl IncomingConnection {
     #[inline]
     pub fn activate<F>(self, handler: F) -> PeerConnection
     where
-        F: Fn(&PeerConnection, Result<&Dictionary, Error>) + Send + Sync + 'static,
+        F: FnMut(&PeerConnection, Result<&Dictionary, Error>) + Send + 'static,
     {
         PeerConnection::start(self.inactive, handler)
     }
