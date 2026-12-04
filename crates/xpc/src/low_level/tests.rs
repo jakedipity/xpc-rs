@@ -11,7 +11,8 @@ use std::{
 };
 
 use super::{
-    ClosedFlag, Event, InactiveConnection, TakeOnce, anonymous_listener, connect_to, with_event,
+    ClosedFlag, Event, InactiveConnection, InactiveListener, TakeOnce, anonymous_listener,
+    connect_to, with_event,
 };
 use crate::{
     error::ErrorKind,
@@ -86,7 +87,7 @@ fn inactive_connections_drop_without_crashing() {
     drop(InactiveConnection::mach_service(
         c"com.example.xpc-rs.missing",
     ));
-    drop(InactiveConnection::mach_service_listener(
+    drop(InactiveListener::mach_service(
         c"com.example.xpc-rs.missing",
     ));
     drop(anonymous_listener());

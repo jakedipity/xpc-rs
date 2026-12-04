@@ -17,6 +17,7 @@ mod array;
 mod data;
 mod date;
 mod dictionary;
+mod endpoint;
 mod fd;
 mod scalar;
 mod string;
@@ -26,6 +27,7 @@ pub use array::{Array, ArrayBuilder};
 pub use data::Data;
 pub use date::Date;
 pub use dictionary::{Dictionary, DictionaryBuilder, ReplyBuilder};
+pub use endpoint::Endpoint;
 pub use fd::Fd;
 pub use scalar::{Bool, Double, Int64, Null, Uint64};
 pub use string::String;
@@ -162,7 +164,7 @@ macro_rules! message_types {
         }
 
         /// Prints the inner value's `Debug` output, and prints `Other` with libxpc's type name,
-        /// such as `Other("endpoint")`.
+        /// such as `Other("shmem")`.
         impl std::fmt::Debug for MessageRef<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match *self {
@@ -210,7 +212,7 @@ macro_rules! message_types {
 }
 
 message_types!(
-    Array, Bool, Data, Date, Dictionary, Double, Fd, Int64, Null, String, Uint64, Uuid
+    Array, Bool, Data, Date, Dictionary, Double, Endpoint, Fd, Int64, Null, String, Uint64, Uuid
 );
 
 impl From<Message> for Retained<Object> {

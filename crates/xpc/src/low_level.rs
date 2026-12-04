@@ -8,6 +8,7 @@ use std::{
     cell::UnsafeCell,
     ffi::{CStr, c_void},
     mem::ManuallyDrop,
+    ops::Deref,
     ptr::{self, NonNull},
     sync::{
         Arc,
@@ -17,15 +18,16 @@ use std::{
 
 use libxpc_sys::{
     XPC_CONNECTION_MACH_SERVICE_LISTENER, xpc_connection_activate, xpc_connection_cancel,
-    xpc_connection_create_mach_service, xpc_connection_send_message,
-    xpc_connection_send_message_with_reply, xpc_connection_send_message_with_reply_sync,
-    xpc_connection_set_event_handler, xpc_connection_t,
+    xpc_connection_create, xpc_connection_create_from_endpoint, xpc_connection_create_mach_service,
+    xpc_connection_send_message, xpc_connection_send_message_with_reply,
+    xpc_connection_send_message_with_reply_sync, xpc_connection_set_event_handler,
+    xpc_connection_t, xpc_endpoint_create,
 };
 
 use crate::{
     block::with_stack_block,
     error::Error,
-    message::Dictionary,
+    message::{Dictionary, Endpoint},
     object::{Object, Ty},
     rc::{Retained, xpc_object},
 };
@@ -49,6 +51,18 @@ xpc_object! {
 pub(crate) struct InactiveConnection {
     conn: Retained<Connection>,
 }
+
+/// A listener that delivers no events until it is activated.
+///
+/// Only an `xpc_connection_create*` function makes one, which libxpc requires of a connection that
+/// makes endpoints. A peer that a listener accepts is an [`InactiveConnection`] instead.
+#[derive(Debug)]
+#[must_use = "dropping an `InactiveListener` cancels it"]
+pub(crate) struct InactiveListener(InactiveConnection);
+
+/// An active listener, which can make endpoints.
+#[derive(Clone, Debug)]
+pub(crate) struct ListenerConnection(Retained<Connection>);
 
 /// An event delivered to a connection's handler.
 #[derive(Debug)]
@@ -243,6 +257,22 @@ impl Connection {
 }
 
 impl InactiveConnection {
+    /// Creates a connection to the listener behind `endpoint`.
+    ///
+    /// This corresponds to
+    /// [`xpc_connection_create_from_endpoint`](libxpc_sys::xpc_connection_create_from_endpoint).
+    #[doc(alias = "xpc_connection_create_from_endpoint")]
+    #[inline]
+    pub(crate) fn from_endpoint(endpoint: &Endpoint) -> Self {
+        // SAFETY: `endpoint` is a live endpoint
+        let ptr = unsafe { xpc_connection_create_from_endpoint(endpoint.as_ptr().cast()) };
+        Self {
+            // SAFETY: `xpc_connection_create_from_endpoint` returns a new connection with one
+            // retain
+            conn: unsafe { Retained::from_raw(ptr.cast()) },
+        }
+    }
+
     /// Creates a connection to the Mach service `name`.
     ///
     /// This corresponds to
@@ -254,24 +284,6 @@ impl InactiveConnection {
         T: AsRef<CStr>,
     {
         Self::create_mach_service(name.as_ref(), 0)
-    }
-
-    /// Creates a listener on the Mach service `name`. The process's launchd plist must list `name`
-    /// under `MachServices`.
-    ///
-    /// This corresponds to
-    /// [`xpc_connection_create_mach_service`](libxpc_sys::xpc_connection_create_mach_service) with
-    /// [`XPC_CONNECTION_MACH_SERVICE_LISTENER`](libxpc_sys::XPC_CONNECTION_MACH_SERVICE_LISTENER).
-    #[doc(alias = "xpc_connection_create_mach_service")]
-    #[inline]
-    pub(crate) fn mach_service_listener<T>(name: T) -> Self
-    where
-        T: AsRef<CStr>,
-    {
-        Self::create_mach_service(
-            name.as_ref(),
-            u64::from(XPC_CONNECTION_MACH_SERVICE_LISTENER),
-        )
     }
 
     /// Sets `handler` and activates the connection. `handler` runs on XPC's queue for each event.
@@ -328,6 +340,77 @@ impl InactiveConnection {
             // retain
             conn: unsafe { Retained::from_raw(ptr.cast()) },
         }
+    }
+}
+
+impl InactiveListener {
+    /// Creates a listener without a name, which clients reach through its
+    /// [`endpoint`](ListenerConnection::endpoint).
+    ///
+    /// This corresponds to [`xpc_connection_create`](libxpc_sys::xpc_connection_create).
+    #[doc(alias = "xpc_connection_create")]
+    #[inline]
+    pub(crate) fn anonymous() -> Self {
+        // SAFETY: A null name and queue create an anonymous listener on libxpc's default queue
+        let ptr = unsafe { xpc_connection_create(ptr::null(), ptr::null_mut()) };
+        Self(InactiveConnection {
+            // SAFETY: `xpc_connection_create` returns a new connection with one retain
+            conn: unsafe { Retained::from_raw(ptr.cast()) },
+        })
+    }
+
+    /// Creates a listener on the Mach service `name`. The process's launchd plist must list `name`
+    /// under `MachServices`.
+    ///
+    /// This corresponds to
+    /// [`xpc_connection_create_mach_service`](libxpc_sys::xpc_connection_create_mach_service) with
+    /// [`XPC_CONNECTION_MACH_SERVICE_LISTENER`](libxpc_sys::XPC_CONNECTION_MACH_SERVICE_LISTENER).
+    #[doc(alias = "xpc_connection_create_mach_service")]
+    #[inline]
+    pub(crate) fn mach_service<T>(name: T) -> Self
+    where
+        T: AsRef<CStr>,
+    {
+        Self(InactiveConnection::create_mach_service(
+            name.as_ref(),
+            u64::from(XPC_CONNECTION_MACH_SERVICE_LISTENER),
+        ))
+    }
+
+    /// Sets `handler` and activates the listener, as [`InactiveConnection::activate`] does.
+    ///
+    /// # Aborts
+    ///
+    /// Aborts the process if `handler` panics.
+    #[inline]
+    pub(crate) fn activate<F>(self, handler: F) -> ListenerConnection
+    where
+        F: Fn(&Connection, Event<'_>) + Send + Sync + 'static,
+    {
+        ListenerConnection(self.0.activate(handler))
+    }
+}
+
+impl ListenerConnection {
+    /// Returns an endpoint that clients connect to this listener through.
+    ///
+    /// This corresponds to [`xpc_endpoint_create`](libxpc_sys::xpc_endpoint_create).
+    #[doc(alias = "xpc_endpoint_create")]
+    #[inline]
+    pub(crate) fn endpoint(&self) -> Retained<Endpoint> {
+        // SAFETY: Only `InactiveListener`'s constructors make a listener, and both call an
+        // `xpc_connection_create*` function, as libxpc requires. The endpoint comes with one
+        // retain.
+        unsafe { Retained::from_raw(xpc_endpoint_create(self.0.as_conn_ptr()).cast()) }
+    }
+}
+
+impl Deref for ListenerConnection {
+    type Target = Connection;
+
+    #[inline]
+    fn deref(&self) -> &Connection {
+        &self.0
     }
 }
 
@@ -458,44 +541,14 @@ impl Drop for ClosedFlag {
 }
 
 #[cfg(test)]
-pub(crate) fn anonymous_listener() -> InactiveConnection {
-    use libxpc_sys::xpc_connection_create;
-
-    // SAFETY: A null name and queue create an anonymous listener on libxpc's default queue
-    let ptr = unsafe { xpc_connection_create(ptr::null(), ptr::null_mut()) };
-    InactiveConnection {
-        // SAFETY: `xpc_connection_create` returns a new connection with one retain
-        conn: unsafe { Retained::from_raw(ptr.cast()) },
-    }
+pub(crate) fn anonymous_listener() -> InactiveListener {
+    InactiveListener::anonymous()
 }
 
-/// Connects to an anonymous listener.
+/// Connects to a listener through its endpoint.
 #[cfg(test)]
-pub(crate) fn connect_to(listener: &Connection) -> InactiveConnection {
-    use libxpc_sys::{xpc_connection_create_from_endpoint, xpc_endpoint_create, xpc_release};
-
-    // SAFETY: `listener` is a live anonymous listener, the endpoint is released after the
-    // connection takes its own reference, and the new connection comes with one retain
-    unsafe {
-        let endpoint = xpc_endpoint_create(listener.as_conn_ptr());
-        let ptr = xpc_connection_create_from_endpoint(endpoint);
-        xpc_release(endpoint.cast());
-        InactiveConnection {
-            conn: Retained::from_raw(ptr.cast()),
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn endpoint() -> Retained<Object> {
-    use libxpc_sys::xpc_endpoint_create;
-
-    let listener = anonymous_listener().activate(|_, _| {});
-    // SAFETY: `listener` is a live anonymous listener, and the endpoint comes with one retain
-    let endpoint =
-        unsafe { Retained::from_raw(xpc_endpoint_create(listener.as_conn_ptr()).cast()) };
-    listener.cancel();
-    endpoint
+pub(crate) fn connect_to(listener: &ListenerConnection) -> InactiveConnection {
+    InactiveConnection::from_endpoint(&listener.endpoint())
 }
 
 #[cfg(test)]
