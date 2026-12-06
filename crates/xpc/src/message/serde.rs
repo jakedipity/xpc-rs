@@ -65,10 +65,51 @@
 //! Serde has no type for a file descriptor, an endpoint, a UUID or a date. So [`Fd`],
 //! [`Endpoint`], [`Uuid`] and [`Date`] implement [`Serialize`], and their [`Retained`] forms
 //! implement [`Deserialize`]. A field of one of these types passes its XPC object through
-//! [`to_dictionary`] and [`from_dictionary`] unchanged.
+//! [`to_dictionary`] and [`from_dictionary`] unchanged. Other formats use a serde form:
 //!
-//! Only this module's functions handle them. Any other serializer or deserializer returns an
-//! error, and so does a plain field, such as an `i64`, that meets one in a dictionary.
+//! | XPC | serde form |
+//! |---|---|
+//! | [`Uuid`] | a hyphenated string such as `6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f61` in a human-readable format, and 16 bytes otherwise |
+//! | [`Date`] | an `i64` of nanoseconds since the Unix epoch |
+//! | [`Fd`], [`Endpoint`] | none, so serializing one to another format fails |
+//!
+//! A plain field reads the same form from a dictionary, so a `String` field reads a [`Uuid`]'s
+//! text and an `i64` field a [`Date`]'s nanoseconds. A `Retained<Uuid>` or `Retained<Date>` field
+//! reads the form too, such as a UUID's text in a dictionary built from JSON. An [`Fd`] or an
+//! [`Endpoint`] needs a `Retained<Fd>` or `Retained<Endpoint>` field.
+//!
+//! # Untyped values
+//!
+//! [`Value`], [`ValueRef`], [`Dictionary`] and [`Array`] implement [`Serialize`], and [`Value`]
+//! implements [`Deserialize`], so a message converts without a matching struct.
+//! [`to_dictionary`] and [`from_dictionary`] pass the object itself through, so a [`Value`] field
+//! keeps its exact XPC type, such as a [`Uint64`] or an [`Fd`].
+//!
+//! Other formats get each value's serde form, from the tables above. Values without a variant of
+//! their own, such as shared memory, have none, and serializing one fails, as it does for a string
+//! or key that isn't UTF-8.
+//!
+//! A [`Value`] read from another format takes the XPC type that fits the data. An integer becomes
+//! an [`Int64`] when it fits, and a [`Uint64`] only above `i64::MAX`, because formats report every
+//! non-negative integer as unsigned and C peers read an [`Int64`]. A float becomes a [`Double`], a
+//! string a [`String`](super::String), bytes [`Data`], a sequence an [`Array`], a map a
+//! [`Dictionary`], and null a [`Null`]. A round trip through a format like JSON loses what JSON
+//! doesn't keep, so a [`Uuid`] comes back as a [`String`](super::String).
+//!
+//! ```
+//! use serde_json::json;
+//! use xpc::message::Dictionary;
+//!
+//! let dict = Dictionary::builder()
+//!     .insert_string(c"name", c"counter")
+//!     .insert_int64(c"count", 3)
+//!     .build();
+//! let logged = serde_json::to_value(&dict)?;
+//! assert_eq!(logged, json!({ "name": "counter", "count": 3 }));
+//! # Ok::<(), serde_json::Error>(())
+//! ```
+//!
+//! [`Value`]: super::Value
 //!
 //! # Buffered values
 //!
@@ -76,11 +117,12 @@
 //! enums before it reads them. An adjacently tagged enum buffers its content only when the
 //! dictionary lists the content key before the tag key, and libxpc decides that order.
 //!
-//! A buffered value can't hold an XPC object, so [`Fd`], [`Endpoint`], [`Uuid`] and [`Date`] fail
-//! to deserialize there. One in a buffered dictionary fails even under a key the type doesn't
-//! declare, so a peer that adds such a field breaks a receiver that flattens. They serialize in a
-//! flattened struct, but not in the tuple or struct variants of a flattened or internally tagged
-//! enum, which serde buffers on the way out too.
+//! A buffered value can't hold an XPC object, so it travels in its serde form. A [`Uuid`] or a
+//! [`Date`] still reads back from its form, and one written from the tuple or struct variant of a
+//! flattened or internally tagged enum, which serde buffers on the way out too, arrives as a
+//! [`String`](super::String) or an [`Int64`]. An [`Fd`] or an [`Endpoint`] fails, even under a
+//! key the type doesn't declare, so a peer that adds such a field breaks a receiver that
+//! flattens. A buffered [`Value`] gets the XPC type that fits its form.
 //!
 //! Serde can't read a buffered value into an `i128` or `u128` field, even a small one, so buffered
 //! fields need `i64` for signed values and `u64` for unsigned ones.
@@ -267,31 +309,67 @@ impl de::Error for Error {
 trait Marked: XpcObject {
     const NAME: &'static str;
     const MARKER: &'static str;
+
+    /// Reads the object's serde form from a deserializer other than this module's.
+    fn from_serde<'de, D: Deserializer<'de>>(_deserializer: D) -> Result<Retained<Self>, D::Error> {
+        Err(D::Error::custom(format_args!(
+            "only `xpc::message::serde::from_dictionary` can deserialize a `Retained<{}>`",
+            Self::NAME
+        )))
+    }
+
+    /// Reads a dictionary value of another XPC type, as a type with a serde form reads that form.
+    fn from_other<'de, D: Deserializer<'de>>(
+        found: &Object,
+        _deserializer: D,
+    ) -> Result<Retained<Self>, D::Error> {
+        Err(D::Error::custom(mismatch(Self::NAME, found)))
+    }
 }
 
 macro_rules! marked {
-    ($($ty:ident),*) => {
-        const MARKERS: &[&str] = &[$(<$ty as Marked>::MARKER),*];
+    ($($ty:ident $(=> $from_serde:path)?),*) => {
+        const MARKERS: &[&str] = &[$(<$ty as Marked>::MARKER,)* VALUE];
 
         $(
             impl Marked for $ty {
                 const NAME: &'static str = stringify!($ty);
                 const MARKER: &'static str = concat!("$xpc::private::", stringify!($ty));
+
+                $(
+                    fn from_serde<'de, D: Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Retained<Self>, D::Error> {
+                        $from_serde(deserializer)
+                    }
+
+                    fn from_other<'de, D: Deserializer<'de>>(
+                        found: &Object,
+                        deserializer: D,
+                    ) -> Result<Retained<Self>, D::Error> {
+                        $from_serde(deserializer)
+                            .map_err(|_| D::Error::custom(mismatch(Self::NAME, found)))
+                    }
+                )?
             }
 
             /// Puts the object itself in the dictionary that
             /// [`to_dictionary`](crate::message::serde::to_dictionary) builds. Other serializers
-            /// return an error.
+            /// get its serde form, which the [module docs](crate::message::serde) describe.
             #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
             impl Serialize for $ty {
                 fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                    serializer.serialize_newtype_struct(<$ty as Marked>::MARKER, &Carrier(self))
+                    serializer.serialize_newtype_struct(
+                        <$ty as Marked>::MARKER,
+                        &Carrier(ValueRef::$ty(self)),
+                    )
                 }
             }
 
             /// Takes the object from the dictionary that
             /// [`from_dictionary`](crate::message::serde::from_dictionary) reads. Other
-            /// deserializers return an error.
+            /// deserializers read its serde form, which the
+            /// [module docs](crate::message::serde) describe.
             #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
             impl<'de> Deserialize<'de> for Retained<$ty> {
                 fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -305,7 +383,11 @@ macro_rules! marked {
     };
 }
 
-marked!(Fd, Endpoint, Uuid, Date);
+marked!(Fd, Endpoint, Uuid => value::uuid_from_serde, Date => value::date_from_serde);
+
+/// The name an untyped value travels under, so this module's serializer and deserializer pass the
+/// object itself.
+const VALUE: &str = "$xpc::private::Value";
 
 /// Serializes the object that `self` owns a reference to.
 #[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
@@ -370,17 +452,21 @@ impl Drop for SlotGuard {
     }
 }
 
-struct Carrier<'a, T>(&'a T);
+/// Hands an object to this module's serializer while it waits, and serializes the object's serde
+/// form for any other serializer.
+struct Carrier<'a>(ValueRef<'a>);
 
 /// The unit struct a [`Carrier`] serializes as. Only this module's serializer claims the object
 /// behind it, so another serializer that meets a [`Carrier`] can't take the object.
 const CARRIER: &str = "$xpc::private::Carrier";
 
-impl<T: Marked> Serialize for Carrier<'_, T> {
+impl Serialize for Carrier<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        stage(self.0.as_object(), T::NAME).map_err(S::Error::custom)?;
+        if !stage(self.0.as_object()) {
+            return value::Form(self.0).serialize(serializer);
+        }
         let out = serializer.serialize_unit_struct(CARRIER);
-        unstage(T::NAME).map_err(S::Error::custom).and(out)
+        unstage().map_err(S::Error::custom).and(out)
     }
 }
 
@@ -391,27 +477,31 @@ fn only_through(name: &str) -> Error {
     ))
 }
 
-fn stage(obj: &Object, name: &str) -> Result<(), Error> {
+/// Leaves `obj` for this module's serializer when it waits for one, and returns whether it did.
+fn stage(obj: &Object) -> bool {
     match SLOT.replace(Slot::Idle) {
         Slot::Waiting => {
             SLOT.set(Slot::Staged(ManuallyDrop::new(obj.to_owned())));
-            Ok(())
+            true
         }
         other => {
             SLOT.set(other);
-            Err(only_through(name))
+            false
         }
     }
 }
 
 /// Fails when another serializer left the object unclaimed, and sets the slot waiting again for
 /// this module's serializer.
-fn unstage(name: &str) -> Result<(), Error> {
+fn unstage() -> Result<(), Error> {
     match SLOT.replace(Slot::Idle) {
         Slot::Staged(obj) => {
             drop(ManuallyDrop::into_inner(obj));
             SLOT.set(Slot::Waiting);
-            Err(only_through(name))
+            Err(Error::new(
+                "another serializer met an XPC object meant for \
+                 `xpc::message::serde::to_dictionary`",
+            ))
         }
         other => {
             SLOT.set(other);
@@ -444,21 +534,26 @@ impl<'de, T: Marked> Visitor<'de> for ObjectVisitor<T> {
         write!(f, "an XPC `{}`", T::NAME)
     }
 
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, _: D) -> Result<Self::Value, D::Error> {
-        take(T::NAME)
-            .and_then(|obj| obj.downcast::<T>().map_err(|obj| mismatch(T::NAME, &obj)))
-            .map_err(D::Error::custom)
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        match take() {
+            Some(obj) => obj
+                .downcast::<T>()
+                .or_else(|obj| T::from_other(&obj, deserializer)),
+            None => T::from_serde(deserializer),
+        }
     }
 }
 
-fn take(name: &str) -> Result<Retained<Object>, Error> {
+/// Takes the object this module's deserializer offers, if it offers one.
+fn take() -> Option<Retained<Object>> {
     match SLOT.replace(Slot::Idle) {
-        Slot::Filled(obj) => Ok(ManuallyDrop::into_inner(obj)),
+        Slot::Filled(obj) => Some(ManuallyDrop::into_inner(obj)),
         other => {
             SLOT.set(other);
-            Err(Error::new(format_args!(
-                "only `xpc::message::serde::from_dictionary` can deserialize a `Retained<{name}>`"
-            )))
+            None
         }
     }
 }
@@ -729,11 +824,10 @@ impl Capture {
         let Some(_guard) = self.0 else {
             return out.map(|out| Some(or_null(out)));
         };
-        out.and_then(|_| match SLOT.replace(Slot::Idle) {
-            Slot::Filled(obj) => Ok(Some(ManuallyDrop::into_inner(obj))),
-            _ => Err(Error::new(
-                "only this crate's XPC types can use a `$xpc::private` name",
-            )),
+        // A value that serde buffered arrives in its serde form, not through the slot
+        out.map(|out| match SLOT.replace(Slot::Idle) {
+            Slot::Filled(obj) => Some(ManuallyDrop::into_inner(obj)),
+            _ => out,
         })
     }
 }
@@ -940,8 +1034,6 @@ fn unsupported(value: ValueRef<'_>) -> Error {
     let field = match value {
         ValueRef::Fd(_) => Fd::NAME,
         ValueRef::Endpoint(_) => Endpoint::NAME,
-        ValueRef::Uuid(_) => Uuid::NAME,
-        ValueRef::Date(_) => Date::NAME,
         _ => return Error::new(format_args!("XPC type {found} has no serde equivalent")),
     };
     Error::new(format_args!(
@@ -983,6 +1075,8 @@ impl<'de> Deserializer<'de> for ValueDeserializer<'de> {
                 value: None,
             }),
             ValueRef::Null(_) => visitor.visit_unit(),
+            ValueRef::Uuid(v) => visitor.visit_string(v.to_string()),
+            ValueRef::Date(v) => visitor.visit_i64(v.unix_nanos()),
             other => Err(unsupported(other)),
         }
     }
@@ -1230,6 +1324,8 @@ impl<'de> VariantAccess<'de> for EnumDeserializer<'de> {
         })
     }
 }
+
+mod value;
 
 #[cfg(test)]
 mod tests;
