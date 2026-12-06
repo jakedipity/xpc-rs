@@ -1,20 +1,25 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::CString,
     fs::File,
+    marker::PhantomData,
     os::fd::AsFd,
     panic::{self, AssertUnwindSafe},
 };
 
 use ::serde::{
     Deserialize, Serialize, Serializer,
-    de::{DeserializeOwned, IntoDeserializer, value},
+    de::{DeserializeOwned, IntoDeserializer, Visitor, value},
 };
 
-use super::{Error, from_dictionary, to_dictionary};
+use super::{
+    Error, ObjectVisitor, ValueDeserializer, ValueSerializer, from_dictionary, to_dictionary,
+    value::{ValueVisitor, deserialize_uuid, serialize_uuid},
+};
 use crate::{
     message::{
         Array, AsValue, Data, Date, Dictionary, Double, Endpoint, Fd, Int64, Null, String, Uint64,
-        Uuid, ValueRef,
+        Uuid, Value, ValueRef,
         tests::{endpoint, unwrapped},
     },
     rc::Retained,
@@ -149,6 +154,11 @@ fn write_err<T: Serialize>(value: T) -> std::string::String {
         .expect_err("serialization fails")
         .to_string()
 }
+
+const UUID: [u8; 16] = [
+    0x6f, 0x1c, 0x0a, 0x52, 0x9b, 0x3e, 0x4d, 0x1f, 0x8a, 0x7c, 0x2e, 0x5b, 0x9d, 0x0c, 0x4f, 0x61,
+];
+const UUID_TEXT: &str = "6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f61";
 
 fn dev_null() -> Retained<Fd> {
     Fd::new(File::open("/dev/null").unwrap().as_fd()).unwrap()
@@ -484,7 +494,7 @@ fn any_reads_every_plain_type() {
 }
 
 #[test]
-fn plain_fields_reject_xpc_types() {
+fn plain_fields_read_the_serde_forms_of_xpc_types() {
     use serde_json::Value as Json;
 
     assert_eq!(
@@ -496,12 +506,12 @@ fn plain_fields_reject_xpc_types() {
         "v: an XPC endpoint deserializes only into a `Retained<Endpoint>` that serde doesn't buffer, so not under `#[serde(flatten)]` or in an untagged or internally tagged enum"
     );
     assert_eq!(
-        read_err::<Json>(Uuid::new([1; 16])),
-        "v: an XPC uuid deserializes only into a `Retained<Uuid>` that serde doesn't buffer, so not under `#[serde(flatten)]` or in an untagged or internally tagged enum"
+        read::<Json>(Uuid::new(UUID)).unwrap(),
+        Json::from(UUID_TEXT)
     );
     assert_eq!(
-        read_err::<i64>(Date::from_unix_nanos(1)),
-        "v: an XPC date deserializes only into a `Retained<Date>` that serde doesn't buffer, so not under `#[serde(flatten)]` or in an untagged or internally tagged enum"
+        read::<Json>(Date::from_unix_nanos(1)).unwrap(),
+        Json::from(1)
     );
     assert_eq!(
         read_err::<Json>(unwrapped()),
@@ -720,7 +730,7 @@ fn unknown_fields_skip_xpc_types() {
 }
 
 #[test]
-fn other_serializers_reject_xpc_types() {
+fn other_formats_use_serde_forms() {
     let fd = dev_null();
     let err = serde_json::to_string(&fd).unwrap_err();
     assert_eq!(
@@ -729,8 +739,32 @@ fn other_serializers_reject_xpc_types() {
          serde buffers"
     );
     assert!(serde_json::to_string(&*endpoint()).is_err());
-    assert!(serde_json::to_string(&Uuid::new([0; 16])).is_err());
-    assert!(serde_json::to_string(&Date::from_unix_nanos(0)).is_err());
+
+    let uuid = Uuid::new(UUID);
+    assert_eq!(
+        serde_json::to_string(&uuid).unwrap(),
+        format!("\"{UUID_TEXT}\"")
+    );
+    let date = Date::from_unix_nanos(-5);
+    assert_eq!(serde_json::to_string(&date).unwrap(), "-5");
+    assert_eq!(
+        serde_json::from_str::<Retained<Uuid>>(&format!("\"{}\"", UUID_TEXT.to_uppercase()))
+            .unwrap()
+            .as_bytes(),
+        &UUID
+    );
+    assert_eq!(
+        serde_json::from_str::<Retained<Date>>("7")
+            .unwrap()
+            .unix_nanos(),
+        7
+    );
+    assert_eq!(
+        serde_json::from_str::<Retained<Date>>("-7")
+            .unwrap()
+            .unix_nanos(),
+        -7
+    );
 
     let err = serde_json::from_str::<Retained<Fd>>("1").unwrap_err();
     assert_eq!(
@@ -739,7 +773,13 @@ fn other_serializers_reject_xpc_types() {
     );
     assert!(serde_json::from_str::<Retained<Endpoint>>("1").is_err());
     assert!(serde_json::from_str::<Retained<Uuid>>("1").is_err());
-    assert!(serde_json::from_str::<Retained<Date>>("1").is_err());
+    assert_eq!(
+        serde_json::from_str::<Retained<Date>>("18446744073709551615")
+            .unwrap_err()
+            .to_string(),
+        "invalid value: integer `18446744073709551615`, expected nanoseconds since the Unix epoch \
+         at line 1 column 20"
+    );
 
     let number: value::U32Deserializer<value::Error> = 0_u32.into_deserializer();
     let err = Retained::<Fd>::deserialize(number).unwrap_err();
@@ -754,11 +794,9 @@ fn other_serializers_reject_xpc_types() {
 struct Impostor(u32);
 
 #[test]
-fn reserved_names_need_this_crates_types() {
-    assert_eq!(
-        write_err(Impostor(1)),
-        "v: only this crate's XPC types can use a `$xpc::private` name"
-    );
+fn reserved_names_write_other_types_unchanged() {
+    let dict = to_dictionary(&V { v: Impostor(1) }).unwrap();
+    assert_eq!(dict.get_uint64(c"v"), Some(1));
 
     // A slot still holding the offered object would change serde_json's error to a type mismatch
     assert_eq!(read::<Impostor>(Uint64::new(2)).unwrap().0, 2);
@@ -1147,13 +1185,13 @@ fn only_this_serializer_claims_an_xpc_object() {
 
     impl Serialize for Tee<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let json = serde_json::to_string(&Carrier(self.0)).unwrap_err();
+            let json = serde_json::to_string(&Carrier(ValueRef::Fd(self.0))).unwrap_err();
             assert_eq!(
                 json.to_string(),
-                "an `Fd` serializes only through `xpc::message::serde::to_dictionary`, outside \
-                 fields that serde buffers"
+                "another serializer met an XPC object meant for \
+                 `xpc::message::serde::to_dictionary`"
             );
-            Carrier(self.0).serialize(serializer)
+            Carrier(ValueRef::Fd(self.0)).serialize(serializer)
         }
     }
 
@@ -1236,5 +1274,360 @@ fn conversions_match_serde_json() {
     assert_eq!(
         from_dictionary::<Owned>(&numbers).unwrap(),
         json::<Owned>(r#"{"v": [1]}"#)
+    );
+}
+
+#[test]
+fn untyped_values_pass_through_this_modules_functions() {
+    #[derive(Serialize, Deserialize)]
+    struct Message {
+        extra: Value,
+    }
+
+    let dict = Dictionary::builder()
+        .insert(c"fd", dev_null())
+        .insert_uint64(c"small", 5)
+        .build();
+    let value = from_dictionary::<Value>(&dict).unwrap();
+    let Value::Dictionary(read) = &value else {
+        panic!("expected a dictionary, found {value:?}");
+    };
+    assert!(std::ptr::eq(read.as_object(), dict.as_object()));
+    let written = to_dictionary(&value).unwrap();
+    assert!(std::ptr::eq(written.as_object(), dict.as_object()));
+
+    let message = to_dictionary(&Message {
+        extra: Uint64::new(5).into(),
+    })
+    .unwrap();
+    assert!(matches!(message.get(c"extra"), Some(ValueRef::Uint64(_))));
+    let read = from_dictionary::<Message>(&message).unwrap();
+    assert!(matches!(read.extra, Value::Uint64(_)));
+}
+
+#[test]
+fn untyped_values_serialize_to_their_serde_forms() {
+    use serde_json::json;
+
+    let list = Array::builder().push_int64(-1).push(Null::new()).build();
+    let dict = Dictionary::builder()
+        .insert_bool(c"bool", true)
+        .insert_int64(c"int", -2)
+        .insert_uint64(c"uint", u64::MAX)
+        .insert_double(c"double", 1.5)
+        .insert_string(c"string", c"text")
+        .insert_data(c"data", &[1, 2])
+        .insert(c"null", Null::new())
+        .insert(c"list", &list)
+        .insert(c"uuid", Uuid::new(UUID))
+        .insert(c"date", Date::from_unix_nanos(9))
+        .build();
+    assert_eq!(
+        serde_json::to_value(&dict).unwrap(),
+        json!({
+            "bool": true,
+            "int": -2,
+            "uint": u64::MAX,
+            "double": 1.5,
+            "string": "text",
+            "data": [1, 2],
+            "null": null,
+            "list": [-1, null],
+            "uuid": UUID_TEXT,
+            "date": 9,
+        })
+    );
+    assert_eq!(serde_json::to_value(&list).unwrap(), json!([-1, null]));
+    assert_eq!(
+        serde_json::to_value(Value::from(Int64::new(3))).unwrap(),
+        json!(3)
+    );
+
+    let err = |value: Value| serde_json::to_value(value).unwrap_err().to_string();
+    assert_eq!(
+        err(dev_null().into()),
+        "an `Fd` serializes only through `xpc::message::serde::to_dictionary`, outside fields that \
+         serde buffers"
+    );
+    assert_eq!(
+        err(endpoint().into()),
+        "an `Endpoint` serializes only through `xpc::message::serde::to_dictionary`, outside \
+         fields that serde buffers"
+    );
+    assert_eq!(err(unwrapped().into()), "an XPC error has no serde form");
+    assert!(err(String::new(c"\xff").into()).starts_with("a string isn't UTF-8"));
+    let key = Dictionary::builder().insert_bool(c"\xff", true).build();
+    assert!(err(key.into()).starts_with("a string isn't UTF-8"));
+}
+
+#[test]
+fn untyped_values_read_from_other_formats() {
+    let value: Value = serde_json::from_str(
+        r#"{
+            "small": 5,
+            "edge": 9223372036854775807,
+            "over": 9223372036854775808,
+            "big": 18446744073709551615,
+            "negative": -5,
+            "float": 0.5,
+            "text": "x",
+            "flag": true,
+            "none": null,
+            "list": [1, "two"],
+            "map": { "k": 1 }
+        }"#,
+    )
+    .unwrap();
+    let Value::Dictionary(dict) = value else {
+        panic!("expected a dictionary, found {value:?}");
+    };
+    assert_eq!(dict.get_int64(c"small"), Some(5));
+    assert_eq!(dict.get_int64(c"edge"), Some(i64::MAX));
+    assert_eq!(dict.get_uint64(c"over"), Some(1 << 63));
+    assert_eq!(dict.get_uint64(c"big"), Some(u64::MAX));
+    assert_eq!(dict.get_int64(c"negative"), Some(-5));
+    assert_eq!(dict.get_double(c"float"), Some(0.5));
+    assert_eq!(dict.get_string(c"text"), Some(c"x"));
+    assert_eq!(dict.get_bool(c"flag"), Some(true));
+    assert!(matches!(dict.get(c"none"), Some(ValueRef::Null(_))));
+    let list = dict.get_array(c"list").unwrap();
+    assert_eq!(list.get_int64(0), Some(1));
+    assert_eq!(list.get_string(1), Some(c"two"));
+    assert_eq!(
+        dict.get_dictionary(c"map").unwrap().get_int64(c"k"),
+        Some(1)
+    );
+
+    let err = |json: &str| serde_json::from_str::<Value>(json).unwrap_err().to_string();
+    assert!(err(r#""a\u0000""#).starts_with("a string can't contain a nul"));
+    assert!(err(r#"["a\u0000"]"#).starts_with("a string can't contain a nul"));
+    assert!(err(r#"{"a\u0000": 1}"#).starts_with("a key can't contain a nul"));
+    assert!(err(r#"{"a": "\u0000"}"#).starts_with("a string can't contain a nul"));
+
+    let bytes = value::BytesDeserializer::<value::Error>::new(b"ab");
+    assert!(matches!(Value::deserialize(bytes).unwrap(), Value::Data(d) if d.as_slice() == b"ab"));
+    assert!(matches!(
+        ValueVisitor.visit_none::<Error>().unwrap(),
+        Value::Null(_)
+    ));
+    let some = ValueVisitor
+        .visit_some(&mut serde_json::Deserializer::from_str("2"))
+        .unwrap();
+    assert!(matches!(some, Value::Int64(_)));
+    assert_eq!(
+        ValueVisitor.visit_i128::<Error>(1).unwrap_err().to_string(),
+        "invalid type: integer `1` as i128, expected an XPC value"
+    );
+}
+
+#[test]
+fn values_read_their_serde_forms_without_an_offer() {
+    let text = String::new(&CString::new(UUID_TEXT).unwrap());
+    let uuid = ObjectVisitor::<Uuid>(PhantomData)
+        .visit_newtype_struct(ValueDeserializer {
+            value: ValueRef::String(&text),
+        })
+        .unwrap();
+    assert_eq!(uuid.as_bytes(), &UUID);
+
+    let nanos = Int64::new(3);
+    let date = ObjectVisitor::<Date>(PhantomData)
+        .visit_newtype_struct(ValueDeserializer {
+            value: ValueRef::Int64(&nanos),
+        })
+        .unwrap();
+    assert_eq!(date.unix_nanos(), 3);
+
+    let fd = ObjectVisitor::<Fd>(PhantomData)
+        .visit_newtype_struct(ValueDeserializer {
+            value: ValueRef::Int64(&nanos),
+        })
+        .unwrap_err();
+    assert_eq!(
+        fd.to_string(),
+        "only `xpc::message::serde::from_dictionary` can deserialize a `Retained<Fd>`"
+    );
+    let endpoint = ObjectVisitor::<Endpoint>(PhantomData)
+        .visit_newtype_struct(ValueDeserializer {
+            value: ValueRef::Int64(&nanos),
+        })
+        .unwrap_err();
+    assert_eq!(
+        endpoint.to_string(),
+        "only `xpc::message::serde::from_dictionary` can deserialize a `Retained<Endpoint>`"
+    );
+
+    let value = ValueVisitor
+        .visit_newtype_struct(ValueDeserializer {
+            value: ValueRef::Int64(&nanos),
+        })
+        .unwrap();
+    assert!(matches!(value, Value::Int64(_)));
+}
+
+#[test]
+fn uuids_convert_to_and_from_text_and_bytes() {
+    assert_eq!(Uuid::new(UUID).to_string(), UUID_TEXT);
+
+    let uuid = |text: &str| {
+        let text = String::new(&CString::new(text).unwrap());
+        deserialize_uuid(
+            ValueDeserializer {
+                value: ValueRef::String(&text),
+            },
+            true,
+        )
+        .map(|uuid| *uuid.as_bytes())
+    };
+    assert_eq!(uuid(UUID_TEXT).unwrap(), UUID);
+    assert_eq!(uuid(&UUID_TEXT.to_uppercase()).unwrap(), UUID);
+    assert_eq!(
+        uuid("00000000-0000-0000-0000-000000000000").unwrap(),
+        [0; 16]
+    );
+    for bad in [
+        "6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f6",
+        "6f1c0a52x9b3e-4d1f-8a7c-2e5b9d0c4f61",
+        "6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f6g",
+        "6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f-1",
+        "gf1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f61",
+        "6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c-f-1",
+    ] {
+        assert_eq!(
+            uuid(bad).unwrap_err().to_string(),
+            format!("invalid value: string \"{bad}\", expected a hyphenated UUID or 16 bytes")
+        );
+    }
+
+    let bytes = |data: &[u8]| {
+        let data = Data::new(data);
+        deserialize_uuid(
+            ValueDeserializer {
+                value: ValueRef::Data(&data),
+            },
+            false,
+        )
+        .map(|uuid| *uuid.as_bytes())
+    };
+    assert_eq!(bytes(&UUID).unwrap(), UUID);
+    assert_eq!(
+        bytes(&UUID[..15]).unwrap_err().to_string(),
+        "invalid length 15, expected a hyphenated UUID or 16 bytes"
+    );
+
+    let compact = serialize_uuid(&Uuid::new(UUID), ValueSerializer, false)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ValueRef::from(&*compact), ValueRef::Data(d) if d.as_slice() == UUID));
+    let readable = serialize_uuid(&Uuid::new(UUID), ValueSerializer, true)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ValueRef::from(&*readable), ValueRef::String(s) if s.as_bytes() == UUID_TEXT.as_bytes())
+    );
+}
+
+#[test]
+fn buffered_uuids_and_dates_travel_in_their_serde_forms() {
+    #[derive(Serialize, Deserialize)]
+    struct Stamp {
+        id: Retained<Uuid>,
+        at: Retained<Date>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Flattened {
+        #[serde(flatten)]
+        stamp: Stamp,
+    }
+
+    #[derive(Serialize)]
+    enum Event {
+        Stamped {
+            id: Retained<Uuid>,
+            at: Retained<Date>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct FlattenedEnum {
+        #[serde(flatten)]
+        event: Event,
+    }
+
+    let dict = to_dictionary(&Flattened {
+        stamp: Stamp {
+            id: Uuid::new(UUID),
+            at: Date::from_unix_nanos(9),
+        },
+    })
+    .unwrap();
+    assert!(matches!(dict.get(c"id"), Some(ValueRef::Uuid(_))));
+    let read = from_dictionary::<Flattened>(&dict).unwrap();
+    assert_eq!(read.stamp.id.as_bytes(), &UUID);
+    assert_eq!(read.stamp.at.unix_nanos(), 9);
+
+    let dict = to_dictionary(&FlattenedEnum {
+        event: Event::Stamped {
+            id: Uuid::new(UUID),
+            at: Date::from_unix_nanos(9),
+        },
+    })
+    .unwrap();
+    let stamped = dict.get_dictionary(c"Stamped").unwrap();
+    assert_eq!(
+        stamped.get_string(c"id"),
+        Some(c"6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f61")
+    );
+    assert_eq!(stamped.get_int64(c"at"), Some(9));
+
+    // A direct field reads the serde form too, as a buffered one does
+    let read = from_dictionary::<Stamp>(stamped).unwrap();
+    assert_eq!(read.id.as_bytes(), &UUID);
+    assert_eq!(read.at.unix_nanos(), 9);
+    assert_eq!(
+        read_err::<Retained<Uuid>>(Int64::new(1)),
+        "v: expected an XPC `Uuid`, found int64"
+    );
+}
+
+#[test]
+fn flattened_untyped_values_keep_their_childrens_types() {
+    #[derive(Serialize, Deserialize)]
+    struct Request {
+        op: std::string::String,
+        #[serde(flatten)]
+        extra: Value,
+    }
+
+    let extra = Dictionary::builder()
+        .insert(c"id", Uuid::new(UUID))
+        .insert(c"at", Date::from_unix_nanos(9))
+        .insert(c"fd", dev_null())
+        .insert(c"list", Array::builder().push(Uuid::new(UUID)).build())
+        .build();
+    let dict = to_dictionary(&Request {
+        op: "open".into(),
+        extra: extra.into(),
+    })
+    .unwrap();
+    assert!(matches!(dict.get(c"id"), Some(ValueRef::Uuid(_))));
+    assert!(matches!(dict.get(c"at"), Some(ValueRef::Date(_))));
+    assert!(matches!(dict.get(c"fd"), Some(ValueRef::Fd(_))));
+    let list = dict.get_array(c"list").unwrap();
+    assert!(matches!(list.get(0), Some(ValueRef::Uuid(_))));
+
+    // Serde buffers a flattened field on the way in, where it can't hold an fd
+    let plain = Dictionary::builder()
+        .insert_string(c"op", c"open")
+        .insert(c"id", Uuid::new(UUID))
+        .build();
+    let read = from_dictionary::<Request>(&plain).unwrap();
+    let Value::Dictionary(extra) = read.extra else {
+        panic!("expected a dictionary");
+    };
+    assert_eq!(
+        extra.get_string(c"id"),
+        Some(c"6f1c0a52-9b3e-4d1f-8a7c-2e5b9d0c4f61")
     );
 }
